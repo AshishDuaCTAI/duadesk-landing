@@ -626,6 +626,7 @@ async function rrDaily(out, left) {
 async function cronRun() {
   const t0 = Date.now(), left = () => 270000 - (Date.now() - t0);
   const out = { matched: 0, radar: null, pool: [], closed: 0, contacts: 0, sourced: null, sourced_fits: 0, errors: [] };
+  try { out.draft_queue = await processDraftQueue(); } catch (e) { out.errors.push('draft queue: ' + e.message); }
   // 1. applications whose matching did not finish
   const stale = new Date(Date.now() - 15 * 60000).toISOString(), wait = new Date(Date.now() - 3 * 60000).toISOString();
   await sb(`ail_applications?match_state=eq.running&updated_at=lt.${stale}`, { method: 'PATCH', body: { match_state: 'failed' } }).catch(() => {});
@@ -899,6 +900,41 @@ async function outlookDrafts(drafts) {
   }
   return out;
 }
+/* ---------- draft queue: any Claude chat with the Supabase connector adds a row to mail_draft_queue; this puts it in Ashish's Outlook Drafts. It never sends. ---------- */
+const EMAIL_RE = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
+const addrList = v => String(v || '').split(/[,;]/).map(x => x.trim()).filter(Boolean);
+async function processDraftQueue(limit = 20) {
+  const out = { created: 0, failed: 0, waiting: 0, error: null };
+  const rows = await sb(`mail_draft_queue?select=*&status=eq.queued&order=created_at&limit=${limit}`);
+  if (!rows.length) return out;
+  const box = encodeURIComponent(MS().mailbox);
+  for (const d of rows) {
+    // claim the row first, so two runs never create the same draft twice
+    const [mine] = await sb(`mail_draft_queue?id=eq.${+d.id}&status=eq.queued`, { method: 'PATCH', body: { status: 'processing', attempts: (d.attempts || 0) + 1 }, prefer: 'return=representation' });
+    if (!mine) continue;
+    try {
+      const to = addrList(d.to_email), cc = addrList(d.cc), bcc = addrList(d.bcc);
+      const bad = [...to, ...cc, ...bcc].filter(a => !EMAIL_RE.test(a));
+      if (!to.length || bad.length) throw E('Bad address: ' + (bad.join(', ') || 'no recipient'), 400);
+      if (!String(d.subject || '').trim()) throw E('No subject', 400);
+      const rcp = (list, name) => list.map((a, i) => ({ emailAddress: { address: a, ...(name && i === 0 ? { name } : {}) } }));
+      const msg = await msGraph(`/users/${box}/messages`, { method: 'POST', body: {
+        subject: String(d.subject).slice(0, 255),
+        body: d.body_html ? { contentType: 'HTML', content: d.body_html } : { contentType: 'Text', content: d.body_text || '' },
+        toRecipients: rcp(to, d.to_name), ccRecipients: rcp(cc), bccRecipients: rcp(bcc),
+        categories: [String(d.category || 'Claude').slice(0, 60)] } });
+      await sb(`mail_draft_queue?id=eq.${+d.id}`, { method: 'PATCH', body: { status: 'created', outlook_id: msg.id || null, error: null, created_in_outlook_at: new Date().toISOString() } });
+      out.created++;
+    } catch (e) {
+      const permanent = e.status === 400 || (mine.attempts || 0) >= 3;
+      await sb(`mail_draft_queue?id=eq.${+d.id}`, { method: 'PATCH', body: { status: permanent ? 'failed' : 'queued', error: String(e.message).slice(0, 500) } }).catch(() => {});
+      if (permanent) out.failed++; else out.waiting++;
+      out.error = e.message;
+      if (e.status === 403 || e.status === 503) break; // Outlook not connected: leave the rest queued
+    }
+  }
+  return out;
+}
 // Outlook on the web: opens a new message in the signed-in Microsoft 365 mailbox, filled in and ready to send
 const owaLink = d => `https://outlook.office.com/mail/deeplink/compose?to=${encodeURIComponent(d.to)}&subject=${encodeURIComponent(d.subject)}&body=${encodeURIComponent(d.body)}`;
 const mailtoLink = d => `mailto:${encodeURIComponent(d.to)}?subject=${encodeURIComponent(d.subject)}&body=${encodeURIComponent(d.body.replace(/\n/g, '\r\n'))}`;
@@ -1044,6 +1080,11 @@ export default async function handler(req, res) {
     if (req.method !== 'POST') return send(res, 405, { error: 'GET or POST only' });
     const b = await readBody(req);
     if (b.action === 'apply') return send(res, 200, await apply(req, b));
+    if (b.action === 'draft_queue') {
+      if (!(await rateOk(req, 'draft-queue', 60, 30))) return send(res, 429, { error: 'Too many requests' });
+      const r = await processDraftQueue();
+      return send(res, 200, { created: r.created, failed: r.failed, waiting: r.waiting });
+    }
     if (b.action === 'match') {
       if (!checkMatchTok(b.id, b.t)) return send(res, 403, { error: 'Not allowed' });
       try { const r = await matchApplication(+b.id); return send(res, 200, { ok: true, done: !!r.done }); } catch (e) { console.error('ail match', e); return send(res, 200, { ok: true, done: false }); } // the daily job retries
